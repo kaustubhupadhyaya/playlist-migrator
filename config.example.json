@@ -1,0 +1,10 @@
+{
+  "spotify_profile": "spotify",
+  "youtube_profile": "youtube",
+  "youtube_authuser": 0,
+  "state_dir": null,
+  "profiles_dir": null,
+  "artist_aliases": {
+    "source artist name": ["alternate spelling", "別名"]
+  }
+}

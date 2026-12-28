@@ -23,7 +23,7 @@ os.environ.setdefault("SESSION_CLEANUP_GRACE", "86400")
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from config import state_dir  # noqa: E402
-from matching import pick, variant_match  # noqa: E402
+from matching import is_already_present, pick, variant_match  # noqa: E402
 from spotify_client import SpotifyClient  # noqa: E402
 from youtube_client import YouTubeClient  # noqa: E402
 
@@ -121,7 +121,7 @@ def run_playlist(yt: YouTubeClient, playlist: dict, tracks: list[dict], privacy:
         if track["uri"] in added_state and not retry_unmatched:
             results.append({"source": source, "status": "added-previous", "match": None})
             continue
-        already = any(variant_match(source, x) for x in existing)
+        already = is_already_present(source, existing)
         if already:
             results.append({"source": source, "status": "already-present", "match": None})
             if index % 25 == 0:

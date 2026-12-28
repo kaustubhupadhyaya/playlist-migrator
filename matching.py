@@ -12,6 +12,7 @@ from __future__ import annotations
 import re
 import unicodedata
 from difflib import SequenceMatcher
+from functools import lru_cache
 
 from config import load_config
 
@@ -39,6 +40,8 @@ VERSION_TAGS = [
     (r"edit", "edit"),
     (r"\bsped\b", "sped up"),
 ]
+# Precompiled once: re.search(pattern, text) re-looked up the string cache on every call.
+VERSION_TAG_RES = [(re.compile(pattern), tag) for pattern, tag in VERSION_TAGS]
 
 SEQ_PATTERNS = [
     (r"\bv\s*(\d+)\b", "seq:v"),
@@ -47,6 +50,8 @@ SEQ_PATTERNS = [
     (r"\bpart\s*(\d+)\b", "seq:p"),
     (r"\bvol\.?\s*(\d+)\b", "seq:vol"),
 ]
+SEQ_PATTERN_RES = [(re.compile(pattern), prefix) for pattern, prefix in SEQ_PATTERNS]
+TRAILING_SEQ_RE = re.compile(r"\b([2-9])\b\s*$")
 
 NOISE_RE = re.compile(
     r"\b(official|music|video|audio|lyrics?|lyric|visuali[sz]er|hd|4k|8k|explicit|"
@@ -54,6 +59,11 @@ NOISE_RE = re.compile(
     re.IGNORECASE,
 )
 BRACKET_RE = re.compile(r"[\(\[\{]([^\)\]\}]*)[\)\]\}]")
+FEAT_RE = re.compile(r"\b(?:feat|ft|featuring|with)\b\.?\s+[^\)\]\}\-|]+")
+SEP_RE = re.compile(r"\s+[-–—]\s+")
+NON_ALNUM_RE = re.compile(r"[^a-z0-9]+")
+SPACES_RE = re.compile(r"\s+")
+EDGE_SEP_RE = re.compile(r"^(?:\s*-\s*)+|(?:\s*-\s*)+$")
 
 ALIASES = {
     key.lower(): {value.lower() for value in values}
@@ -69,45 +79,63 @@ def fold(text: str) -> str:
 
 def sequence_tags(text: str) -> set[str]:
     tags = set()
-    for pattern, prefix in SEQ_PATTERNS:
-        for match in re.finditer(pattern, text):
+    for pattern, prefix in SEQ_PATTERN_RES:
+        for match in pattern.finditer(text):
             tags.add(f"{prefix}{int(match.group(1))}")
-    trailing = re.search(r"\b([2-9])\b\s*$", text.strip())
+    trailing = TRAILING_SEQ_RE.search(text.strip())
     if trailing:
         tags.add(f"seq:t{trailing.group(1)}")
     return tags
 
 
+@lru_cache(maxsize=4096)
 def parse_title(title: str) -> tuple[str, frozenset[str]]:
     text = fold(title)
-    versions = {tag for pattern, tag in VERSION_TAGS if re.search(pattern, text)}
+    versions = {tag for pattern, tag in VERSION_TAG_RES if pattern.search(text)}
     versions |= sequence_tags(text)
-    for pattern, _tag in VERSION_TAGS:
-        text = re.sub(pattern, " ", text)
-    text = re.sub(r"\b(?:feat|ft|featuring|with)\b\.?\s+[^\)\]\}\-|]+", " ", text)
+    for pattern, _tag in VERSION_TAG_RES:
+        text = pattern.sub(" ", text)
+    text = FEAT_RE.sub(" ", text)
     text = BRACKET_RE.sub(" ", text)
     text = NOISE_RE.sub(" ", text)
-    text = re.sub(r"\s+[-–—]\s+", " zzsep ", text)
-    text = re.sub(r"[^a-z0-9]+", " ", text)
+    text = SEP_RE.sub(" zzsep ", text)
+    text = NON_ALNUM_RE.sub(" ", text)
     text = text.replace(" zzsep ", " - ")
-    text = re.sub(r"\s+", " ", text).strip()
-    text = re.sub(r"^(?:\s*-\s*)+|(?:\s*-\s*)+$", "", text)
+    text = SPACES_RE.sub(" ", text).strip()
+    text = EDGE_SEP_RE.sub("", text)
     return text.strip(), frozenset(versions)
 
 
 def clean_artist(artist: str) -> str:
     text = fold(artist)
     text = re.sub(r"\b(feat|ft|featuring|prod|produced by|the)\b", " ", text)
-    text = re.sub(r"[^a-z0-9]+", " ", text)
-    return re.sub(r"\s+", " ", text).strip()
+    text = NON_ALNUM_RE.sub(" ", text)
+    return SPACES_RE.sub(" ", text).strip()
+
+
+ARTIST_SPLIT_RE = re.compile(r",|;|/|\band\b|\bfeat\b|\bft\b")
 
 
 def artist_tokens(artists) -> set[str]:
     if isinstance(artists, str):
         artists = [artists]
+    if artists is None:
+        artists = []
+    key = tuple(artists)
+    if all(isinstance(a, str) for a in key):
+        return set(_artist_tokens_cached(key))
+    return _artist_tokens_uncached(artists)
+
+
+@lru_cache(maxsize=4096)
+def _artist_tokens_cached(artists: tuple[str, ...]) -> frozenset[str]:
+    return frozenset(_artist_tokens_uncached(artists))
+
+
+def _artist_tokens_uncached(artists) -> set[str]:
     tokens = set()
     for artist in artists or []:
-        for part in re.split(r",|;|/|\band\b|\bfeat\b|\bft\b", fold(artist)):
+        for part in ARTIST_SPLIT_RE.split(fold(artist)):
             cleaned = clean_artist(part)
             if cleaned and cleaned not in {"various artists", "unknown"}:
                 tokens.add(cleaned)
@@ -158,6 +186,11 @@ def _segments(base: str) -> list[str]:
 def base_similarity(a: str, b: str) -> float:
     if not a or not b:
         return 0.0
+    return _base_similarity_cached(a, b)
+
+
+@lru_cache(maxsize=65536)
+def _base_similarity_cached(a: str, b: str) -> float:
     best = 0.0
     for sa in _segments(a):
         for sb in _segments(b):
@@ -165,9 +198,16 @@ def base_similarity(a: str, b: str) -> float:
     return best
 
 
-def compare(source: dict, candidate: dict) -> dict:
-    ba, va = parse_title(source["title"])
-    bb, vb = parse_title(candidate["title"])
+def compare(source: dict, candidate: dict, _cache: dict | None = None) -> dict:
+    if _cache is None:
+        _cache = {}
+    def parsed(track: dict):
+        title = track["title"]
+        if title not in _cache:
+            _cache[title] = parse_title(title)
+        return _cache[title]
+    ba, va = parsed(source)
+    bb, vb = parsed(candidate)
     base_sim = base_similarity(ba, bb)
     art = artist_score(source.get("artists", []), candidate.get("artists", []))
     return {
@@ -189,7 +229,9 @@ def strict_match(source: dict, candidate: dict) -> bool:
 
 
 def variant_match(source: dict, candidate: dict, min_base: float = 0.85) -> bool:
-    info = compare(source, candidate)
+    # Same decision as before (compare() then the base check): both checks only read
+    # the source title, the candidate title and the artists/channel.
+    info = compare(source, candidate, {})
     if not info["base_source"] or not info["base_candidate"] or info["base"] < min_base:
         return False
     return artist_link(source.get("artists", []), candidate.get("artists", []),
@@ -200,14 +242,21 @@ def pick(source: dict, candidates: list[dict], mode: str = "strict"):
     """Return (candidate, info) for the best matching candidate."""
     best = None
     best_info = None
+    # One parsed title per candidate for the whole call (was: parse again for every
+    # strict_match/variant_match and once more in compare for the winner).
+    cache: dict = {}
     for cand in candidates:
+        info = compare(source, cand, cache)
         if mode == "strict":
-            ok = strict_match(source, cand)
+            ok = bool(info["base_source"] and info["base_candidate"]
+                      and info["base"] >= 0.90 and info["artist"] >= 0.30
+                      and info["same_version"])
         else:
-            ok = variant_match(source, cand)
+            ok = bool(info["base_source"] and info["base_candidate"] and info["base"] >= 0.85
+                      and artist_link(source.get("artists", []), cand.get("artists", []),
+                                      cand.get("title", ""), cand.get("channel", "")))
         if not ok:
             continue
-        info = compare(source, cand)
         key = (info["base"], info["artist"], 1 if info["same_version"] else 0)
         if best is None or key > best_info["_key"]:
             best, best_info = cand, {**info, "_key": key}
@@ -223,3 +272,19 @@ def dedupe(items: list[dict], key: str) -> list[dict]:
             seen.add(value)
             out.append(item)
     return out
+
+
+def is_already_present(source: dict, existing: list[dict], min_base: float = 0.85) -> bool:
+    """any(variant_match(source, x) for x in existing), with titles parsed once (lru_cache)."""
+    ba, _va = parse_title(source["title"])
+    if not ba:
+        return False
+    artists = source.get("artists", [])
+    for x in existing:
+        title = x.get("title", "")
+        bb, _vb = parse_title(title)
+        if not bb or base_similarity(ba, bb) < min_base:
+            continue
+        if artist_link(artists, x.get("artists", []), title, x.get("channel", "")):
+            return True
+    return False
